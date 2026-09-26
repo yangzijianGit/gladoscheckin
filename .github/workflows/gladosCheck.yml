@@ -8,23 +8,34 @@ on:
       - 'README.md'
       - 'imgs/'
   schedule:
+    # 每天 08:00 / 20:00 (UTC+8)
     - cron: '0  0,12 * * *'
-  watch:
-    types: started
+
+# 同一时间只跑一个签到，避免定时任务和手动触发互相抢 cookie
+concurrency:
+  group: glados-checkin
+  cancel-in-progress: false
+
+# 显式声明权限：keepalive 需要 contents:write 提交保活，delete-workflow-runs 需要 actions:write
+permissions:
+  contents: write
+  actions: write
 
 jobs:
   build:
     name: Glados checkin
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         python-version: ['3.10']
 
     steps:
-    - uses: actions/checkout@v4
+    # v5 起基于 Node 24（v4 用的 Node 20 已被 GitHub 弃用）
+    - uses: actions/checkout@v6
 
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v6
       with:
         python-version: ${{ matrix.python-version }}
 
@@ -41,6 +52,8 @@ jobs:
 
     - name: keep alive
       uses: HcTech2025/keepalive-workflow@main
+      with:
+        gh_token: ${{ github.token }}
     #  uses: gautamkrishnar/keep-alive-workflow@v2 # using the workflow with default settings
     - name: Delete workflow runs
       uses: Mattraks/delete-workflow-runs@v2
