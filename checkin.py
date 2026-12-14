@@ -32,6 +32,18 @@ import time
 
 import requests
 
+# 优先用 curl_cffi 仿真实 Chrome 的 TLS(JA3) + HTTP2 指纹。
+# 2026-12-12 起 GLaDOS 按「指纹+出口IP」组合判定 Bot check-in；
+# 纯 python-requests 的指纹从数据中心出口基本必被判 Bot（已实测对齐
+# challenge/proof/headers 仍被拒）。curl_cffi 缺失时自动回退 requests。
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
+
+_SESSION = cffi_requests.Session(impersonate="chrome") if cffi_requests is not None else None
+HTTP_BACKEND = "curl_cffi(chrome)" if _SESSION is not None else "requests"
+
 # --------------------------------------------------------------------------- #
 # 配置
 # --------------------------------------------------------------------------- #
@@ -80,6 +92,8 @@ def request(method, url, **kwargs):
     last_error = None
     for attempt in range(1, RETRIES + 1):
         try:
+            if _SESSION is not None:
+                return _SESSION.request(method, url, timeout=TIMEOUT, **kwargs), None
             return requests.request(method, url, timeout=TIMEOUT, **kwargs), None
         except requests.exceptions.RequestException as exc:
             last_error = f"{type(exc).__name__}: {exc}"
@@ -303,6 +317,7 @@ def notify(token, title, content):
 # 入口
 # --------------------------------------------------------------------------- #
 def main():
+    log(f"HTTP 后端: {HTTP_BACKEND}")
     token = (os.environ.get("PUSHPLUS") or "").strip()
 
     raw_cookies = os.environ.get("COOKIES") or ""
