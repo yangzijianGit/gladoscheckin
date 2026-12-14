@@ -159,6 +159,12 @@ def checkin_account(cookie):
         "origin": ORIGIN,
         "user-agent": USER_AGENT,
         "content-type": "application/json;charset=UTF-8",
+        # 对齐官方前端的浏览器头（缺少 Sec-Fetch-*/Accept-Language 会被判为脚本）
+        "accept": "application/json, text/plain, */*",
+        "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
     }
 
     # 第一步：取反 Bot 挑战（Cookie 是否有效也在这里最早暴露）
@@ -189,8 +195,10 @@ def checkin_account(cookie):
         # 前端会等挑战至少存在 2.5 秒再提交，太快即被判 Bot
         time.sleep(CHALLENGE_MIN_AGE)
 
+        # 提交体与官方前端逐项一致：token + nonce + proof。
+        # 不要加 tsState 等额外字段——实测会被服务端判为脚本。
         payload = dict(CHECKIN_PAYLOAD)
-        payload.update({"nonce": nonce, "proof": proof, "tsState": "off"})
+        payload.update({"nonce": nonce, "proof": proof})
 
         response, error = request("POST", CHECKIN_URL, headers=headers, data=json.dumps(payload))
         if response is None:
