@@ -1,0 +1,15 @@
+{
+  "name": "glados-auto-checkin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GLaDOS 本地自动签到（headed Chrome + IMAP 验证码）",
+  "scripts": {
+    "start": "node auto_checkin.js",
+    "setup": "powershell -NoProfile -ExecutionPolicy Bypass -File setup.ps1"
+  },
+  "dependencies": {
+    "imapflow": "^1.0.0",
+    "mailparser": "^3.7.0",
+    "playwright-core": "^1.64.1"
+  }
+}

@@ -25,3 +25,14 @@
 /dist/
 /nbdist/
 /.nb-gradle/
+
+### GLaDOS Cookie 刷新工具 ###
+tools/refresh_cookie/node_modules/
+
+### GLaDOS 本地自动签到 ###
+tools/auto_checkin/node_modules/
+tools/auto_checkin/run_hidden.vbs
+
+### Python ###
+__pycache__/
+*.py[cod]

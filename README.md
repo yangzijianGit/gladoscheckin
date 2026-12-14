@@ -28,11 +28,30 @@
 
 - 点击第一个选项卡后在`Request Headers`下找到`Cookie`，右键复制cookie的值即可
 
-  > 参考格式：koa:sess=eyJ1c2xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxAwMH0=; koa:sess.sig=xJkOxxxxxxxxxxxxxxxtnM;
+  > 参考格式：`gld:sess=...; gld:sess.sig=...`（必须同时包含这两项）
+  >
+  > 注意：GLaDOS 新版的 `gld:sess` 会话服务端有效期约 60 小时，过期后 Actions 会报“没有权限”，需要重新登录获取 Cookie。
 
 ![图片加载失败](imgs/3.png)
 
 - 多账号请在 `COOKIES` 中 添加多个 `cookies` 中间使用 `&`连接即可。（例如： `c1&c3&c3...`）
+
+### 本地全自动签到（推荐）
+
+2026-11 起 GLaDOS 签到接口新增 Turnstile 挑战，GitHub Actions 的无头环境无法完成。请使用本地全自动签到工具：
+
+- 双击 `tools/auto_checkin/setup.cmd`，按提示配置邮箱 IMAP 授权码
+- 双击 `tools/auto_checkin/install_task.cmd`，创建每天 09:00 的计划任务
+- 工具会用可见 Chrome 自动签到；Cookie 过期时自动用邮箱验证码登录
+- 详细说明见 [tools/auto_checkin/README.md](tools/auto_checkin/README.md)
+
+### Cookie 定期刷新
+
+GLaDOS 新版的登录会话约 60 小时过期，无法只靠 GitHub Actions 自维持。仓库提供了本地一键刷新工具：
+
+- 双击 `tools/refresh_cookie/refresh.cmd`
+- 首次运行需要登录 GLaDOS 和 GitHub；之后每 2-3 天运行一次即可
+- 详细说明见 [tools/refresh_cookie/README.md](tools/refresh_cookie/README.md)
 
 3. plus 微信推送（非必须）
 

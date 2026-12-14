@@ -11,8 +11,19 @@ GLaDOS 在鉴权失败时返回的是 **HTTP 200 + {"code": -2, "message": "没�
 行为约定：
 - 签到成功 / 今日已签到        -> 退出码 0，不再发失败邮件
 - Cookie 失效、网络异常、接口异常 -> 打印 ``::error::``（GitHub 会在失败邮件里显示原因）并退出码 1
+
+反 Bot 挑战说明（2026-12-12 前后起强制执行）
+--------------------------------------------------------------------------
+GLaDOS 签到接口新增 challenge：必须先 ``GET /api/user/checkin/challenge``
+取 nonce，等待至少 ~2.5 秒，再提交 ``nonce + proof``
+（proof = sha256(nonce + ".glados-observe-v1")，盐值必须与官方前端逐字一致）。
+不带挑战直接签到会返回 "Bot check-in is not allowed (-1 point)" 并**倒扣积分**。
+正常情况 Actions 用 JSON 流程即可完成；若挑战要求 Turnstile（无头环境无法
+完成），本脚本标记"跳过"并退出码 0，由本地 ``tools/auto_checkin`` 的
+headed 浏览器计划任务补做当天签到。
 """
 
+import hashlib
 import json
 import os
 import re
@@ -25,6 +36,7 @@ import requests
 # 配置
 # --------------------------------------------------------------------------- #
 CHECKIN_URL = "https://glados.cloud/api/user/checkin"
+CHALLENGE_URL = "https://glados.cloud/api/user/checkin/challenge"
 STATUS_URL = "https://glados.cloud/api/user/status"
 REFERER = "https://glados.cloud/console/checkin"
 ORIGIN = "https://glados.cloud/"
@@ -35,6 +47,10 @@ USER_AGENT = (
 )
 # GLaDOS 2026 起签到 token 必须与当前主域名一致（glados.one 已失效 -> glados.cloud）
 CHECKIN_PAYLOAD = {"token": "glados.cloud"}
+
+# challenge 的 proof 盐值：与官方前端逐字一致（含开头的小数点），拼错即 proof 无效。
+CHALLENGE_PROOF_SALT = ".glados-observe-v1"
+CHALLENGE_MIN_AGE = 2.7  # 挑战至少要存在 2.5 秒再提交，太快会被判 Bot
 
 TIMEOUT = 20  # 单次请求超时（秒）
 RETRIES = 3  # 网络类错误重试次数
@@ -99,12 +115,44 @@ def is_auth_error(code, message):
     return any(keyword in lowered for keyword in AUTH_ERROR_KEYWORDS)
 
 
+def dead_cookie_message(cookie, detail):
+    hint = ""
+    if "gld:sess" not in cookie:
+        # GLaDOS 2026 起把会话 Cookie 从 koa:sess 改名为 gld:sess，旧格式一律被拒
+        hint = "（注意：当前 Cookie 不是 gld:sess 格式，GLaDOS 已停用 koa:sess）"
+    return (
+        "Cookie 已失效或无权限：请重新登录 https://glados.cloud 复制 Cookie"
+        "（应为 gld:sess=...; gld:sess.sig=...），更新仓库 Secret COOKIES"
+        + hint + "；接口返回：" + (detail or "没有权限")
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 单个账号签到
 # --------------------------------------------------------------------------- #
+def fetch_checkin_challenge(headers):
+    """获取签到挑战。返回 (challenge, error)；error 为 "AUTH_FAILED" 表示 Cookie 失效。"""
+    response, error = request("GET", CHALLENGE_URL, headers=headers)
+    if response is None:
+        return None, f"获取签到挑战失败（网络异常：{error}）"
+
+    body = as_json(response)
+    if not isinstance(body, dict):
+        return None, f"签到挑战返回异常（HTTP {response.status_code}，非 JSON）"
+
+    code = body.get("code")
+    message = str(body.get("message") or "").strip()
+    if is_auth_error(code, message):
+        return None, "AUTH_FAILED"
+    nonce = body.get("nonce")
+    if code != 0 or not isinstance(nonce, str) or not 0 < len(nonce) <= 4096:
+        return None, f"签到挑战返回异常（接口可能又变了）：{message or body}"
+    return body, None
+
+
 def checkin_account(cookie):
-    """签到单个账号。返回 dict：ok / status / days / email / alert / need_action。"""
-    info = {"ok": False, "status": "", "days": "未知", "email": "未知", "alert": False}
+    """签到单个账号。返回 dict：ok / skipped / status / days / email / alert。"""
+    info = {"ok": False, "skipped": False, "status": "", "days": "未知", "email": "未知", "alert": False}
     headers = {
         "cookie": cookie,
         "referer": REFERER,
@@ -113,22 +161,54 @@ def checkin_account(cookie):
         "content-type": "application/json;charset=UTF-8",
     }
 
-    response, error = request("POST", CHECKIN_URL, headers=headers, data=json.dumps(CHECKIN_PAYLOAD))
-    if response is None:
-        info["status"] = f"签到请求失败（网络异常：{error}）"
+    # 第一步：取反 Bot 挑战（Cookie 是否有效也在这里最早暴露）
+    challenge, challenge_error = fetch_checkin_challenge(headers)
+    if challenge is None:
+        info["status"] = (
+            dead_cookie_message(cookie, "没有权限")
+            if challenge_error == "AUTH_FAILED"
+            else challenge_error
+        )
         info["alert"] = True
         return info
 
-    body = as_json(response)
-    if not isinstance(body, dict):
-        info["status"] = f"签到接口返回异常（HTTP {response.status_code}，非 JSON，可能被拦截）"
-        info["alert"] = True
-        return info
+    body = {}
+    skipped = False
+    if challenge.get("turnstile"):
+        # Actions 是无头环境，无法完成 Turnstile；交给本地 headed 任务。
+        skipped = True
+    else:
+        nonce = str(challenge.get("nonce"))
+        ttl = challenge.get("ttl")
+        if isinstance(ttl, (int, float)) and ttl <= CHALLENGE_MIN_AGE * 1000:
+            info["status"] = f"签到挑战有效期过短（ttl={ttl}ms），无法在过期前完成等待提交"
+            info["alert"] = True
+            return info
+
+        proof = hashlib.sha256((nonce + CHALLENGE_PROOF_SALT).encode("utf-8")).hexdigest()
+        # 前端会等挑战至少存在 2.5 秒再提交，太快即被判 Bot
+        time.sleep(CHALLENGE_MIN_AGE)
+
+        payload = dict(CHECKIN_PAYLOAD)
+        payload.update({"nonce": nonce, "proof": proof, "tsState": "off"})
+
+        response, error = request("POST", CHECKIN_URL, headers=headers, data=json.dumps(payload))
+        if response is None:
+            info["status"] = f"签到请求失败（网络异常：{error}）"
+            info["alert"] = True
+            return info
+
+        parsed = as_json(response)
+        if not isinstance(parsed, dict):
+            info["status"] = f"签到接口返回异常（HTTP {response.status_code}，非 JSON，可能被拦截）"
+            info["alert"] = True
+            return info
+        body = parsed
 
     code = body.get("code")
     message = str(body.get("message") or "").strip()
     # 注意：这里必须用 response 里的业务码判断，不能只看 HTTP 200
-    auth_failed = is_auth_error(code, message)
+    auth_failed = is_auth_error(code, message) if body else False
 
     # 账号状态（剩余天数 / 邮箱）：字段缺失不能让脚本崩
     status_body = None
@@ -158,16 +238,15 @@ def checkin_account(cookie):
             info["email"] = mask_email(payload_data.get("email"))
 
     if auth_failed:
-        hint = ""
-        if "gld:sess" not in cookie:
-            # GLaDOS 2026 起把会话 Cookie 从 koa:sess 改名为 gld:sess，旧格式一律返回「没有权限」
-            hint = "（注意：当前 Cookie 不是 gld:sess 格式，GLaDOS 已停用 koa:sess）"
-        info["status"] = (
-            "Cookie 已失效或无权限：请重新登录 https://glados.cloud 复制 Cookie"
-            "（应为 gld:sess=...; gld:sess.sig=...），更新仓库 Secret COOKIES"
-            + hint + "；接口返回：" + (message or f"code={code}")
-        )
+        info["status"] = dead_cookie_message(cookie, message or f"code={code}")
         info["alert"] = True
+        return info
+
+    # Turnstile 挑战只能由本地 headed 浏览器完成；Actions 这里标记跳过，
+    # 不计入失败，也不发失败邮件。
+    if skipped or body.get("reason") == "turnstile":
+        info["skipped"] = True
+        info["status"] = "本次 Actions 跳过：签到需要 Turnstile，请由本地计划任务完成"
         return info
 
     points_match = POINTS_PATTERN.search(message)
@@ -180,6 +259,12 @@ def checkin_account(cookie):
         info["status"] = "今日已签到"
     elif "please checkin via" in lowered:
         info["status"] = f"签到被拒绝，接口要求更换域名/Token：{message}"
+        info["alert"] = True
+    elif "bot check-in" in lowered or "automated check-in" in lowered:
+        info["status"] = (
+            "GLaDOS 仍判定为机器人签到（已提交 challenge/proof 仍被拒，"
+            "接口反 Bot 规则可能又升级了）：" + message
+        )
         info["alert"] = True
     elif code == 0:
         info["ok"] = True
@@ -221,13 +306,15 @@ def main():
         log(f"::error::{reason}")
         return 1
 
-    success = repeats = fail = 0
+    success = repeats = fail = skipped = 0
     alerts = []
     blocks = []
     for index, cookie in enumerate(cookies, 1):
         log(f"开始处理第 {index}/{len(cookies)} 个账号")
         info = checkin_account(cookie)
-        if info["ok"]:
+        if info.get("skipped"):
+            skipped += 1
+        elif info["ok"]:
             if "今日已签到" in info["status"]:
                 repeats += 1
             else:
@@ -251,9 +338,18 @@ def main():
     title = f"Glados: 成功{success},失败{fail}"
     if repeats:
         title = f"Glados: 成功{success},已签到{repeats},失败{fail}"
+    if skipped:
+        title = f"Glados: 跳过{skipped}(需本地签到),成功{success},失败{fail}"
+        if repeats:
+            title = f"Glados: 跳过{skipped}(需本地签到),成功{success},已签到{repeats},失败{fail}"
     if alerts:
         title += "（需处理）"
-    notify(token, title, content)
+
+    # 纯“跳过”不推送，避免每天两条噪音；实际签到由本地任务负责。
+    if alerts or success or repeats or fail:
+        notify(token, title, content)
+    else:
+        log("本次 Actions 全部跳过（Turnstile 需本地完成），不发送推送。")
 
     if alerts:
         for alert in alerts:
