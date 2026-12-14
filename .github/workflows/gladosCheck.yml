@@ -49,6 +49,10 @@ jobs:
       env:
         PUSHPLUS: ${{ secrets.PUSHPLUS }}
         COOKIES: ${{ secrets.COOKIES }}
+        # 2026-12 起 GLaDOS 封机房 IP 签到（Bot check-in，且 -1 分/次），
+        # Actions 只做 Cookie 健康检查；真实签到由本地计划任务执行。
+        # GLaDOS 日后放开可改回 checkin。
+        CHECKIN_MODE: probe
 
     - name: keep alive
       uses: HcTech2025/keepalive-workflow@main

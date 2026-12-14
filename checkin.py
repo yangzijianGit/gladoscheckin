@@ -14,13 +14,17 @@ GLaDOS 在鉴权失败时返回的是 **HTTP 200 + {"code": -2, "message": "没�
 
 反 Bot 挑战说明（2026-12-12 前后起强制执行）
 --------------------------------------------------------------------------
-GLaDOS 签到接口新增 challenge：必须先 ``GET /api/user/checkin/challenge``
-取 nonce，等待至少 ~2.5 秒，再提交 ``nonce + proof``
+GLaDOS 签到接口新增 challenge：先 ``GET /api/user/checkin/challenge`` 取
+nonce，等待至少 ~2.5 秒，再提交 ``nonce + proof``
 （proof = sha256(nonce + ".glados-observe-v1")，盐值必须与官方前端逐字一致）。
-不带挑战直接签到会返回 "Bot check-in is not allowed (-1 point)" 并**倒扣积分**。
-正常情况 Actions 用 JSON 流程即可完成；若挑战要求 Turnstile（无头环境无法
-完成），本脚本标记"跳过"并退出码 0，由本地 ``tools/auto_checkin`` 的
-headed 浏览器计划任务补做当天签到。
+实测 2026-12-14：即使 challenge/proof/headers 全部对齐官方前端、并用
+curl_cffi 仿 Chrome TLS 指纹，从 GitHub Actions runner（机房 IP）提交
+仍被判 "Bot check-in is not allowed"——判定叠加了 IP 信誉维度，Actions
+无法绕过，继续试每天倒扣 1 分。
+因此 Actions 侧默认运行 ``CHECKIN_MODE=probe``（只做 Cookie 健康检查，
+不发签到请求）；真实签到由 ``tools/auto_checkin`` 的本地计划任务
+（每天 09:00，headed Chrome + IMAP 自动重登）完成。若 GLaDOS 日后放开，
+把 Secret/变量里的 CHECKIN_MODE 改回 ``checkin`` 即可恢复 Actions 签到。
 """
 
 import hashlib
@@ -38,11 +42,18 @@ import requests
 # challenge/proof/headers 仍被拒）。curl_cffi 缺失时自动回退 requests。
 try:
     from curl_cffi import requests as cffi_requests
+    from curl_cffi import exceptions as cffi_exceptions
 except ImportError:
     cffi_requests = None
+    cffi_exceptions = None
 
 _SESSION = cffi_requests.Session(impersonate="chrome") if cffi_requests is not None else None
 HTTP_BACKEND = "curl_cffi(chrome)" if _SESSION is not None else "requests"
+
+# curl_cffi 与 requests 的异常体系相互独立，重试需要同时兜住两者
+_NETWORK_ERRORS = (requests.exceptions.RequestException,)
+if cffi_exceptions is not None:
+    _NETWORK_ERRORS += (cffi_exceptions.RequestException,)
 
 # --------------------------------------------------------------------------- #
 # 配置
@@ -95,7 +106,7 @@ def request(method, url, **kwargs):
             if _SESSION is not None:
                 return _SESSION.request(method, url, timeout=TIMEOUT, **kwargs), None
             return requests.request(method, url, timeout=TIMEOUT, **kwargs), None
-        except requests.exceptions.RequestException as exc:
+        except _NETWORK_ERRORS as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             log(f"请求失败（第 {attempt}/{RETRIES} 次）{method} {url} -> {last_error}")
             if attempt < RETRIES:
@@ -164,10 +175,8 @@ def fetch_checkin_challenge(headers):
     return body, None
 
 
-def checkin_account(cookie):
-    """签到单个账号。返回 dict：ok / skipped / status / days / email / alert。"""
-    info = {"ok": False, "skipped": False, "status": "", "days": "未知", "email": "未知", "alert": False}
-    headers = {
+def build_headers(cookie):
+    return {
         "cookie": cookie,
         "referer": REFERER,
         "origin": ORIGIN,
@@ -180,6 +189,47 @@ def checkin_account(cookie):
         "sec-fetch-mode": "cors",
         "sec-fetch-site": "same-origin",
     }
+
+
+def probe_account(cookie):
+    """健康检查模式：只查 Cookie 有效性与账号状态，不提交签到。
+    2026-12 起 GLaDOS 对机房 IP 的签到必判 Bot（且可能扣分），Actions 改用本模式；
+    签到主责由本地 tools/auto_checkin 计划任务承担。
+    Cookie 失效只提醒不置错，避免已退居二线的 Secret 天天发失败邮件。"""
+    info = {"ok": False, "skipped": True, "status": "", "days": "未知", "email": "未知", "alert": False}
+    response, error = request("GET", STATUS_URL, headers=build_headers(cookie))
+    if response is None:
+        info["status"] = f"健康检查失败（网络异常：{error}）"
+        info["alert"] = True
+        return info
+    body = as_json(response)
+    if not isinstance(body, dict):
+        info["status"] = f"健康检查异常（HTTP {response.status_code}，非 JSON）"
+        info["alert"] = True
+        return info
+    data = body.get("data")
+    if isinstance(data, dict):
+        raw_days = data.get("leftDays")
+        if raw_days is not None:
+            info["days"] = str(raw_days).split(".")[0]
+        info["email"] = mask_email(data.get("email"))
+    message = str(body.get("message") or "").strip()
+    if is_auth_error(body.get("code"), message):
+        info["status"] = (
+            "Actions 里的 COOKIES Secret 已过期（不影响本地任务签到）；"
+            "如需恢复 Actions 侧监控，运行 tools/refresh_cookie/refresh.cmd 刷新"
+        )
+        return info
+    info["ok"] = True
+    info["skipped"] = False
+    info["status"] = f"Cookie 有效，剩余 {info['days']} 天（签到由本地计划任务执行）"
+    return info
+
+
+def checkin_account(cookie):
+    """签到单个账号。返回 dict：ok / skipped / status / days / email / alert。"""
+    info = {"ok": False, "skipped": False, "status": "", "days": "未知", "email": "未知", "alert": False}
+    headers = build_headers(cookie)
 
     # 第一步：取反 Bot 挑战（Cookie 是否有效也在这里最早暴露）
     challenge, challenge_error = fetch_checkin_challenge(headers)
@@ -320,6 +370,13 @@ def main():
     log(f"HTTP 后端: {HTTP_BACKEND}")
     token = (os.environ.get("PUSHPLUS") or "").strip()
 
+    mode = (os.environ.get("CHECKIN_MODE") or "checkin").strip().lower()
+    if mode not in ("checkin", "probe"):
+        log(f"未知的 CHECKIN_MODE={mode!r}，按 checkin 处理")
+        mode = "checkin"
+    log(f"运行模式: {mode}")
+    ok_word = "有效" if mode == "probe" else "成功"
+
     raw_cookies = os.environ.get("COOKIES") or ""
     cookies = [item.strip() for item in raw_cookies.replace("\n", "&").split("&") if item.strip()]
     if not cookies:
@@ -334,7 +391,7 @@ def main():
     blocks = []
     for index, cookie in enumerate(cookies, 1):
         log(f"开始处理第 {index}/{len(cookies)} 个账号")
-        info = checkin_account(cookie)
+        info = probe_account(cookie) if mode == "probe" else checkin_account(cookie)
         if info.get("skipped"):
             skipped += 1
         elif info["ok"]:
@@ -358,13 +415,13 @@ def main():
     content = "".join(blocks) + "-" * 30
     log("sendContent:\n" + content)
 
-    title = f"Glados: 成功{success},失败{fail}"
+    title = f"Glados: {ok_word}{success},失败{fail}"
     if repeats:
-        title = f"Glados: 成功{success},已签到{repeats},失败{fail}"
+        title = f"Glados: {ok_word}{success},已签到{repeats},失败{fail}"
     if skipped:
-        title = f"Glados: 跳过{skipped}(需本地签到),成功{success},失败{fail}"
+        title = f"Glados: 跳过{skipped}(需本地签到),{ok_word}{success},失败{fail}"
         if repeats:
-            title = f"Glados: 跳过{skipped}(需本地签到),成功{success},已签到{repeats},失败{fail}"
+            title = f"Glados: 跳过{skipped}(需本地签到),{ok_word}{success},已签到{repeats},失败{fail}"
     if alerts:
         title += "（需处理）"
 

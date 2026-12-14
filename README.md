@@ -36,9 +36,11 @@
 
 - 多账号请在 `COOKIES` 中 添加多个 `cookies` 中间使用 `&`连接即可。（例如： `c1&c3&c3...`）
 
-### 本地全自动签到（推荐）
+### 本地全自动签到（必选，Actions 已无法签到）
 
-2026-11 起 GLaDOS 签到接口新增 Turnstile 挑战，GitHub Actions 的无头环境无法完成。请使用本地全自动签到工具：
+2026-12 起 GLaDOS 新增反 Bot 机制：签到前必须获取 challenge（nonce+proof），且对机房出口 IP（GitHub Actions runner）直接返回 `Bot check-in is not allowed` 并倒扣 1 分。已实测对齐官方前端的完整请求（challenge/proof/浏览器头/curl_cffi TLS 指纹）仍被 IP 级拦截，**Actions 无法再完成签到**。
+
+因此 `checkin.py` 在 Actions 中默认运行 `CHECKIN_MODE=probe`（只做 Cookie 健康检查与提醒，不发签到请求），真实签到由本地工具完成：
 
 - 双击 `tools/auto_checkin/setup.cmd`，按提示配置邮箱 IMAP 授权码
 - 双击 `tools/auto_checkin/install_task.cmd`，创建每天 09:00 的计划任务

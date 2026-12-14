@@ -36,3 +36,4 @@ tools/auto_checkin/run_hidden.vbs
 ### Python ###
 __pycache__/
 *.py[cod]
+.acl-reports/
